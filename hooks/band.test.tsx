@@ -25,6 +25,8 @@ const BAND = {
 } as never
 
 let failView = false
+let inline = INLINE
+let resolved = ''
 let abortView = false
 const opened: string[] = []
 
@@ -33,6 +35,8 @@ let clock: ReturnType<typeof mock.clock>
 function fakeEngine(on: On, submitted: string[]) {
   failView = false
   abortView = false
+  inline = INLINE
+  resolved = ''
   opened.length = 0
   clock = mock.clock(on)
   mock.store(on)
@@ -51,7 +55,8 @@ function fakeEngine(on: On, submitted: string[]) {
 
       return out(JSON.stringify(VIEW))
     }
-    if (args.startsWith('api repos/o/r/pulls/7/comments')) return out(INLINE + '\n')
+    if (args.startsWith('api repos/o/r/pulls/7/comments')) return out(inline + '\n')
+    if (args.startsWith('api graphql')) return out(resolved === '' ? '' : resolved + '\n')
 
     return out('')
   })
@@ -60,6 +65,7 @@ function fakeEngine(on: On, submitted: string[]) {
   on('session.start', async () => ({ cwd: '/repo' }))
   on('session.cwd', async () => ({ value: '/repo' }))
   on('ui.toast', async () => ({ value: undefined }) as never)
+  on('ui.notify', async () => ({ value: undefined }) as never)
   on('prompt.submit', async (_$, e) => {
     submitted.push(e.text)
 
@@ -84,7 +90,8 @@ test('a watched PR shows failures and Codex comments; auto hands both off once',
   expect(submitted).toHaveLength(2)
   expect(submitted[0]).toContain('has failing checks on abc1234:\n- unit / air — https://x/run/1')
   expect(submitted[0]).toContain('Investigate and fix')
-  expect(submitted[1]).toContain('- chatgpt-codex-connector on lib/a.ex:4: Handle nil')
+  expect(submitted[1]).toContain('- [inline-11] chatgpt-codex-connector on lib/a.ex:4: Handle nil')
+  expect(submitted[1]).toContain('dismiss_pr_comments')
   expect(submitted[1]).toContain("Don't change code")
 
   await $.command.run({ command: 'pr-watch', args: 'refresh' } as never)
@@ -160,4 +167,26 @@ test('the footer carries the summary; the list above the prompt fits its content
   const panel = ((await band.drawn()) as { children: { props: { width: number } }[] }).children[0]
   expect(panel?.props.width).toBeLessThan(120)
   expect(panel?.props.width).toBeGreaterThan(40)
+})
+
+test('Claude dismisses handled comments with the tool; comments in resolved threads drop off', async ($, on) => {
+  const submitted: string[] = []
+  fakeEngine(on, submitted)
+  await $.session.start({ source: 'startup', cwd: '/repo' } as never)
+  await $.command.run({ command: 'pr-watch', args: 'add https://github.com/o/r/pull/7' } as never)
+  const ui = await $.ui.mount({ ...(BAND as object), surface: 'terminal' } as never)
+  expect(await ui.find({ text: /💬 1 \(codex\)/ })).toBeDefined()
+
+  const missing = await $.tool.call({ tool: 'mcp__pr-watch__dismiss_pr_comments', pr: '8', ids: [] } as never)
+  expect(missing).toMatchObject({ result: 'Not watching 8; watched: o/r#7.' })
+  const done = await $.tool.call({ tool: 'mcp__pr-watch__dismiss_pr_comments', pr: '#7', ids: ['inline-11'] } as never)
+  expect(done).toMatchObject({ result: 'Dismissed 1 comment(s) on o/r#7; 0 still new.' })
+  expect(await ui.find({ text: /💬/ })).toBeUndefined()
+
+  inline = JSON.stringify({ id: 12, u: 'chatgpt-codex-connector[bot]', t: '2099-01-01T00:00:00Z', p: 'lib/a.ex', l: 9, b: 'Another' })
+  await $.command.run({ command: 'pr-watch', args: 'refresh' } as never)
+  expect(await ui.find({ text: /💬 1 \(codex\)/ })).toBeDefined()
+  resolved = '12'
+  await $.command.run({ command: 'pr-watch', args: 'refresh' } as never)
+  expect(await ui.find({ text: /💬/ })).toBeUndefined()
 })

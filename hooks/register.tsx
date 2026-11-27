@@ -2,11 +2,13 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
 import type { WatchedPr } from '../types'
-import { DEFAULT_INSTRUCTIONS, decide, handoffPrompt, isPushCommand, prUrlRef, pushDir, summarize, unseen } from './lib'
+import { DEFAULT_INSTRUCTIONS, ago, decide, handoffPrompt, isPushCommand, prUrlRef, pushDir, summarize, unseen } from './lib'
 import type { Decision } from './lib'
 
 const POLL_MS = 60_000
 const INSTRUCTIONS_KEY = { ci: 'instructions.ci', comments: 'instructions.comments' } as const
+const RESOLVED_THREADS =
+  'query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{isResolved comments(first:1){nodes{databaseId}}}}}}}'
 
 const prs = atom({ plugin: 'pr-watch', key: 'prs' } as const, [])
 
@@ -101,17 +103,35 @@ async function doRefresh($: $, key: string): Promise<void> {
     `repos/${pr.repo}/pulls/${pr.number}/comments`,
     '--paginate',
     '--jq',
-    '.[]|{id,u:.user.login,t:.created_at,p:.path,l:(.line // .original_line),b:.body}',
+    '.[]|{id,r:.in_reply_to_id,u:.user.login,t:.created_at,p:.path,l:(.line // .original_line),b:.body}',
   ])
-
   if (inline.isAborted) return
+  const [owner, name] = pr.repo.split('/')
+  const threads = await gh($, [
+    'api',
+    'graphql',
+    '--paginate',
+    '-F',
+    `owner=${owner}`,
+    '-F',
+    `name=${name}`,
+    '-F',
+    `number=${pr.number}`,
+    '-f',
+    `query=${RESOLVED_THREADS}`,
+    '--jq',
+    '.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved)|.comments.nodes[0].databaseId',
+  ])
+  if (threads.isAborted) return
+  // Without thread states, resolved comments would come back as new; keep the last inline comments instead.
+  const isInlineOk = inline.ok && threads.ok
   let snapshot: ReturnType<typeof summarize>
   try {
-    snapshot = summarize(JSON.parse(view.out), inline.ok ? inline.out : '', login)
+    snapshot = summarize(JSON.parse(view.out), isInlineOk ? inline.out : '', login, isInlineOk ? threads.out : '')
   } catch (error) {
     return setError($, key, `could not read gh output: ${String(error)}`)
   }
-  const error = inline.ok ? undefined : `inline comments unavailable: ${inline.err}`
+  const error = isInlineOk ? undefined : `inline comments unavailable: ${inline.ok ? threads.err : inline.err}`
 
   let decision: Decision = { notify: [], handoff: [], patch: {} }
   let current: WatchedPr | undefined
@@ -120,7 +140,7 @@ async function doRefresh($: $, key: string): Promise<void> {
       if (p.key !== key) return p
       const isFirst = p.snapshot === undefined
       const prior = p.snapshot?.comments.filter(c => c.kind === 'inline') ?? []
-      const comments = inline.ok ? snapshot.comments : [...snapshot.comments, ...prior]
+      const comments = isInlineOk ? snapshot.comments : [...snapshot.comments, ...prior]
       const { error: _old, ...rest } = p
       const next: WatchedPr = { ...rest, snapshot: { ...snapshot, comments }, ...(error ? { error } : {}) }
       decision = decide(next, isFirst)
@@ -193,6 +213,27 @@ async function markSeen($: $, key: string): Promise<void> {
   )
 }
 
+/** Marks comments seen: the given ids, or every new one when none are given. `ref` is a PR URL or number; empty works when one PR is watched. */
+async function dismiss($: $, ref: string, ids: string[]): Promise<string> {
+  const list = await read($, prs)
+  const url = prUrlRef(ref)
+  const number = ref.trim().replace(/^#/, '')
+  const pr =
+    url !== undefined
+      ? list.find(p => p.key === `${url.repo}#${url.number}`)
+      : number === ''
+        ? list.length === 1
+          ? list[0]
+          : undefined
+        : list.find(p => String(p.number) === number)
+  if (pr === undefined) return `Not watching ${ref || 'a single PR'}; watched: ${list.map(p => p.key).join(', ') || 'none'}.`
+  const fresh = unseen(pr).map(c => c.id)
+  const chosen = ids.length === 0 ? fresh : ids.filter(id => fresh.includes(id))
+  await update($, prs, all => all.map(p => (p.key === pr.key ? { ...p, seenIds: [...new Set([...p.seenIds, ...chosen])] } : p)))
+
+  return `Dismissed ${chosen.length} comment(s) on ${pr.key}; ${fresh.length - chosen.length} still new.`
+}
+
 function fit(text: string, room: number): string {
   return text.length <= room ? text : `${text.slice(0, Math.max(1, room - 1))}…`
 }
@@ -224,7 +265,7 @@ function rowCells(pr: WatchedPr): number {
     isOpen && c.pending > 0 && `⏳ ${c.pending}`,
     isOpen && c.failed.length === 0 && c.pending === 0 && c.total > 0 && `✅ ${c.passed}`,
     isOpen && c.total === 0 && 'no checks',
-    fresh.length > 0 && `💬 ${fresh.length} (${[...new Set(fresh.map(x => x.author.replace('chatgpt-codex-connector', 'codex')))].join(', ')})`,
+    fresh.length > 0 && `💬 ${fresh.length} (${[...new Set(fresh.map(x => x.author.replace('chatgpt-codex-connector', 'codex')))].join(', ')}) ${newest(fresh)}`,
     fresh.length > 0 && ' 📨 assess ',
     fresh.length > 0 && 'dismiss',
     s.codex === 'reviewing' && '🔍 codex',
@@ -234,6 +275,11 @@ function rowCells(pr: WatchedPr): number {
   ].filter((x): x is string => typeof x === 'string')
 
   return Math.max(title, parts.reduce((n, x) => n + cells(x), 0) + 2 * parts.length)
+}
+
+/** The age of the newest comment, so a fresh one reads differently from one that sat there for days. */
+function newest(fresh: { at: string }[]): string {
+  return ago(fresh.reduce((max, c) => (c.at > max ? c.at : max), ''), Date.now())
 }
 
 function summaryText(list: WatchedPr[]): string | undefined {
@@ -282,6 +328,19 @@ export const register: Register = on => {
         properties: {
           pr: { type: 'string', description: 'PR URL or number; empty for the current branch.' },
           cwd: { type: 'string', description: 'Repository or worktree directory for a number or empty pr.' },
+        },
+      },
+      isDeferred: false,
+    })
+    await $.tool.register({
+      name: 'dismiss_pr_comments',
+      description:
+        "Mark review comments on a PR in the user's PR watch band as handled, so the band stops showing them as new. Call it once you've assessed or addressed comments (e.g. after a pr-watch hand-off, which lists ids in brackets like [inline-123]). Comments in resolved threads, or that the user replied to, drop off by themselves. pr: URL or number (empty if one PR is watched); ids: comment ids, or empty for all new ones.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pr: { type: 'string', description: 'PR URL or number; empty when only one PR is watched.' },
+          ids: { type: 'array', items: { type: 'string' }, description: 'Comment ids from the hand-off, e.g. inline-123; empty for every new comment.' },
         },
       },
       isDeferred: false,
@@ -348,6 +407,13 @@ export const register: Register = on => {
 
     return { result: await watch($, ref, cwd) }
   }).catch(() => ({ result: 'pr-watch could not add the PR; the user can run /pr-watch add <url>.' }))
+
+  on('tool.call', { tool: 'mcp__pr-watch__dismiss_pr_comments' }, async ($, e) => {
+    const ref = typeof e.pr === 'string' ? e.pr : typeof e.pr === 'number' ? String(e.pr) : ''
+    const ids = Array.isArray(e.ids) ? e.ids.filter((x): x is string => typeof x === 'string') : []
+
+    return { result: await dismiss($, ref, ids) }
+  }).catch(() => ({ result: 'pr-watch could not dismiss the comments; the user can press dismiss in the panel.' }))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const ran = await next(e)
@@ -441,7 +507,7 @@ export const register: Register = on => {
                     {fresh.length > 0 && (
                       <Box flexShrink={1}>
                         <Text color="claude" wrap="truncate-end">
-                          💬 {fresh.length} ({authors})
+                          💬 {fresh.length} ({authors}) <Text dimColor>{newest(fresh)}</Text>
                         </Text>
                       </Box>
                     )}

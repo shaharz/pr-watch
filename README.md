@@ -12,15 +12,17 @@ Needs the GitHub CLI (`gh`) logged in. Built against Claude Code 2.1.295; the fu
 
 ## What it shows
 
-Two lines per watched PR: the title (click it to open the PR), then ❌ failing checks by name, ⏳ running checks or ✅ when all pass; 💬 new comments since you last dismissed them, with their authors; 🔍 while Codex reviews and 👍 when it finished with nothing to say. Errors from `gh` (auth, rate limits) show on the row.
+Two lines per watched PR: the title (click it to open the PR), then ❌ failing checks by name, ⏳ running checks or ✅ when all pass; 💬 new comments since you last dismissed them, with their authors and the age of the newest; 🔍 while Codex reviews and 👍 when it finished with nothing to say. Errors from `gh` (auth, rate limits) show on the row.
 
-Codex's findings arrive as inline review comments, which count as comments; its summary comment only drives the 🔍/👍 status. Reviews with no text (bare approvals) are not comments.
+Codex's findings arrive as inline review comments, which count as comments; its summary comment only drives the 🔍/👍 status. Reviews with no text (bare approvals) are not comments. An inline comment stops counting once its thread is resolved or you reply after it.
 
 PRs join the panel when a session runs `gh pr create` or pushes a branch that has a PR, when Claude calls the `watch_pr` tool, or with `/pr-watch add <url|number>`. The list is per session. It polls every 60 seconds and sends a notification when checks finish or new comments arrive.
 
 ## Hand-off
 
 Row buttons: `🔧 fix` (beside the failing checks) hands them to Claude, `📨 assess` (beside the new comments) hands those over, `dismiss` marks the new comments read without handing them over, `auto off`/`auto on` toggles automatic hand-off (each failing set of checks once per commit, each comment once), `×` stops watching.
+
+Claude can dismiss comments too: hand-offs list each comment's id, and the `dismiss_pr_comments` tool marks the ones it has assessed or addressed as seen.
 
 Default instructions:
 

@@ -31,7 +31,7 @@ export type WatchedPr = {
   isAuto: boolean
   snapshot?: Snapshot
   error?: string
-  /** Comment ids the person marked seen (or handed off from the band). */
+  /** Comment ids marked seen: dismissed in the band, handed off from it, or dismissed by Claude. */
   seenIds: string[]
   /** Comment ids already announced; the first snapshot announces nothing. */
   notifiedIds: string[]

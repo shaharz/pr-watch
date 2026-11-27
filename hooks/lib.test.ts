@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { WatchedPr } from '../types'
-import { classifyChecks, decide, handoffPrompt, isPushCommand, pushDir, summarize } from './lib'
+import { ago, classifyChecks, decide, handoffPrompt, isPushCommand, pushDir, summarize } from './lib'
 
 const VIEW = {
   title: 'Number adults first',
@@ -55,6 +55,34 @@ describe('summarize', () => {
   })
 })
 
+describe('summarize threads', () => {
+  const lines = (...xs: object[]) => xs.map(x => JSON.stringify(x)).join('\n')
+  const codex = (id: number, t: string, r?: number) => ({ id, ...(r ? { r } : {}), u: 'chatgpt-codex-connector[bot]', t, p: 'a.ex', l: 1, b: 'x' })
+  const mine = (id: number, t: string, r: number) => ({ id, r, u: 'me', t, p: 'a.ex', l: 1, b: 'done' })
+  const ids = (inline: string, resolved = '') => summarize({ ...VIEW, comments: [], reviews: [] }, inline, 'me', resolved).comments.map(c => c.id)
+
+  test('drops comments in resolved threads', () => {
+    expect(ids(lines(codex(1, 'T1'), codex(2, 'T1'), codex(3, 'T2', 2)), '2\n')).toEqual(['inline-1'])
+  })
+
+  test('drops comments I replied after, keeps ones posted after my reply', () => {
+    expect(ids(lines(codex(1, 'T1'), mine(2, 'T2', 1), codex(3, 'T3', 1)))).toEqual(['inline-3'])
+  })
+})
+
+describe('ago', () => {
+  const now = Date.parse('2026-10-09T12:00:00Z')
+  test('rounds down to the largest unit, and clamps the future to now', () => {
+    expect(['2026-10-09T11:59:30Z', '2026-10-09T11:55:00Z', '2026-10-09T09:00:00Z', '2026-10-07T11:00:00Z', '2099-01-01T00:00:00Z'].map(t => ago(t, now))).toEqual([
+      'now',
+      '5m',
+      '3h',
+      '2d',
+      'now',
+    ])
+  })
+})
+
 function pr(overrides: Partial<WatchedPr>): WatchedPr {
   return { key: 'o/r#7', repo: 'o/r', number: 7, isAuto: false, seenIds: [], notifiedIds: [], handedIds: [], snapshot: summarize(VIEW, INLINE, 'me'), ...overrides }
 }
@@ -99,7 +127,7 @@ describe('handoffPrompt', () => {
 
   test('lists the given comments with file and line for inline ones', () => {
     const text = handoffPrompt(pr({}), 'comments', 'Read it.', ['IC_4'])
-    expect(text).toContain('- telphan: Can we rename this?\n\n')
+    expect(text).toContain('- [IC_4] telphan: Can we rename this?\n\n')
     expect(text).not.toContain('Handle nil infant')
   })
 })

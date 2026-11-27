@@ -82,7 +82,7 @@ type ViewJson = {
   reviews: { id: string; author: { login: string } | null; state: string; submittedAt: string | null; body: string }[]
 }
 
-type InlineJson = { id: number; u: string; t: string; p?: string; l?: number | null; b: string }
+type InlineJson = { id: number; r?: number | null; u: string; t: string; p?: string; l?: number | null; b: string }
 
 function clip(body: string): string {
   const flat = body
@@ -97,8 +97,11 @@ function clip(body: string): string {
   return flat.length > 300 ? flat.slice(0, 299) + '…' : flat
 }
 
-/** Turns `gh pr view --json` and the inline-comment lines into what the band shows; drops `me`, ignored bots and Codex's own summary. */
-export function summarize(view: ViewJson, inlineLines: string, me: string): Snapshot {
+/**
+ * Turns `gh pr view --json` and the inline-comment lines into what the band shows; drops `me`, ignored bots and Codex's own summary.
+ * An inline comment also drops once its thread is resolved (`resolvedLines`: one thread-root id per line) or `me` replied after it.
+ */
+export function summarize(view: ViewJson, inlineLines: string, me: string, resolvedLines = ''): Snapshot {
   const isOther = (who: string) => who !== me && !IGNORED_AUTHORS.has(who)
   const comments: CommentItem[] = []
   let codex: Snapshot['codex'] = 'none'
@@ -118,11 +121,20 @@ export function summarize(view: ViewJson, inlineLines: string, me: string): Snap
     const verdict = r.state === 'APPROVED' ? 'approved' : r.state === 'CHANGES_REQUESTED' ? 'requested changes' : ''
     comments.push({ id: r.id, author: who, at: r.submittedAt, kind: 'review', body: clip([verdict, r.body].filter(Boolean).join(': ')) })
   }
-  for (const line of inlineLines.split('\n')) {
-    if (line.trim() === '') continue
-    const c = JSON.parse(line) as InlineJson
+  const resolved = new Set(resolvedLines.split('\n').filter(l => l.trim() !== '').map(Number))
+  const inline = inlineLines
+    .split('\n')
+    .filter(l => l.trim() !== '')
+    .map(l => JSON.parse(l) as InlineJson)
+  const myLastReply = new Map<number, string>()
+  for (const c of inline) {
+    const root = c.r ?? c.id
+    if (login(c.u) === me && c.t > (myLastReply.get(root) ?? '')) myLastReply.set(root, c.t)
+  }
+  for (const c of inline) {
     const who = login(c.u)
-    if (!isOther(who)) continue
+    const root = c.r ?? c.id
+    if (!isOther(who) || resolved.has(root) || (myLastReply.get(root) ?? '') > c.t) continue
     comments.push({
       id: `inline-${c.id}`,
       author: who,
@@ -146,6 +158,16 @@ export function summarize(view: ViewJson, inlineLines: string, me: string): Snap
     codex,
     comments,
   }
+}
+
+/** How long ago an ISO time was, in the largest whole unit: `now`, `5m`, `3h`, `2d`. */
+export function ago(at: string, now: number): string {
+  const minutes = Math.floor((now - Date.parse(at)) / 60_000)
+  if (!(minutes >= 1)) return 'now'
+  if (minutes < 60) return `${minutes}m`
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`
+
+  return `${Math.floor(minutes / 1440)}d`
 }
 
 export function unseen(pr: WatchedPr): CommentItem[] {
@@ -229,7 +251,7 @@ export function handoffPrompt(pr: WatchedPr, what: 'ci' | 'comments', instructio
     .map(c => {
       const where = c.kind === 'inline' ? ` on ${c.path ?? '?'}${c.line ? `:${c.line}` : ''}` : c.kind === 'review' ? ' (review)' : ''
 
-      return `- ${c.author}${where}: ${c.body}`
+      return `- [${c.id}] ${c.author}${where}: ${c.body}`
     })
 
   return [
@@ -237,6 +259,7 @@ export function handoffPrompt(pr: WatchedPr, what: 'ci' | 'comments', instructio
     ...items,
     '',
     `Full text: \`gh api repos/${pr.repo}/pulls/${pr.number}/comments\` (inline) and \`gh pr view ${pr.number} --repo ${pr.repo} --comments\`.`,
+    `Once you've assessed or addressed a comment, mark it handled in the PR panel with the dismiss_pr_comments tool (ids in brackets).`,
     '',
     instructions,
   ].join('\n')
