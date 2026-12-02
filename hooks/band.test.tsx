@@ -211,7 +211,10 @@ test('Claude dismisses handled comments with the tool; comments in resolved thre
 
   const missing = await $.tool.call({ tool: 'mcp__pr-watch__dismiss_pr_comments', pr: '8', ids: [] } as never)
   expect(missing).toMatchObject({ result: 'Not watching 8; watched: o/r#7.' })
-  const done = await $.tool.call({ tool: 'mcp__pr-watch__dismiss_pr_comments', pr: '#7', ids: ['inline-11'] } as never)
+  await ui.press({ key: 'o/r#7:cm' })
+  expect(submitted.at(-1)).toContain('[inline-11]')
+  expect(await ui.find({ text: /💬 1 \(codex\)/ })).toBeDefined()
+  const done =await $.tool.call({ tool: 'mcp__pr-watch__dismiss_pr_comments', pr: '#7', ids: ['inline-11'] } as never)
   expect(done).toMatchObject({ result: 'Dismissed 1 comment(s) on o/r#7; 0 still new.' })
   expect(await ui.find({ text: /💬/ })).toBeUndefined()
 

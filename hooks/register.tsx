@@ -209,7 +209,7 @@ async function handOff($: $, key: string, what: 'ci' | 'comments'): Promise<void
       if (p.key !== key) return p
       if (what === 'ci') return { ...p, handedCiKey: `${s.sha}:${s.checks.failed.map(f => f.name).join(',')}` }
 
-      return { ...p, handedIds: [...new Set([...p.handedIds, ...ids])], seenIds: [...new Set([...p.seenIds, ...ids])] }
+      return { ...p, handedIds: [...new Set([...p.handedIds, ...ids])] }
     }),
   )
 }
