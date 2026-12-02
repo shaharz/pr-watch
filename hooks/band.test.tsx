@@ -148,6 +148,38 @@ test('an aborted gh call leaves the row as it was, with no error', async ($, on)
   expect(await ui.find({ text: /❌ 1 unit \/ air/ })).toBeDefined()
 })
 
+test('polling keeps refreshing the band after a /clear, which fires no session.start', async ($, on) => {
+  const submitted: string[] = []
+  fakeEngine(on, submitted)
+  on('session.end', async (_$, e) => ({ sessionId: e.sessionId }))
+  await $.session.start({ source: 'startup', cwd: '/repo' } as never)
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: {} } as never)
+  await $.command.run({ command: 'pr-watch', args: 'add https://github.com/o/r/pull/7' } as never)
+  const ui = await $.ui.mount({ ...(BAND as object), surface: 'terminal' } as never)
+  expect(await ui.find({ text: /❌ 1 unit \/ air/ })).toBeDefined()
+
+  failView = true
+  await clock.advance(60_000)
+  expect(await ui.find({ text: /⚠ HTTP 403: API rate limit exceeded/ })).toBeDefined()
+})
+
+test('an aborted background poll shows on the row instead of leaving a stale snapshot', async ($, on) => {
+  const submitted: string[] = []
+  fakeEngine(on, submitted)
+  await $.session.start({ source: 'startup', cwd: '/repo' } as never)
+  await $.command.run({ command: 'pr-watch', args: 'add https://github.com/o/r/pull/7' } as never)
+  const ui = await $.ui.mount({ ...(BAND as object), surface: 'terminal' } as never)
+
+  abortView = true
+  await clock.advance(60_000)
+  expect(await ui.find({ text: /⚠ refresh aborted/ })).toBeDefined()
+  expect(await ui.find({ text: /❌ 1 unit \/ air/ })).toBeDefined()
+
+  abortView = false
+  await clock.advance(60_000)
+  expect(await ui.find({ text: /⚠/ })).toBeUndefined()
+})
+
 test('the footer carries the summary; the list above the prompt fits its content', async ($, on) => {
   const submitted: string[] = []
   fakeEngine(on, submitted)

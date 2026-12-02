@@ -32,15 +32,17 @@ let me: string | undefined
 let poller: Timer | undefined
 let drainer: Timer | undefined
 
-// Work that outlives a hook's dispatch is queued here and run by a timer started in
-// session.start, since a call made on a hook's own $ is aborted once that dispatch ends.
+// Slow work a hook asks for is queued here and run by a timer started in session.start,
+// so a tool result or button press doesn't wait on gh. The timers run on session.start's $
+// (a timer callback gets no handle of its own) and must survive a /clear, which fires
+// session.end but no new session.start.
 type Job = { kind: 'watch'; ref: string; cwd: string } | { kind: 'refresh'; key: string }
 const jobs: Job[] = []
 
 async function drain($: $): Promise<void> {
   for (let job = jobs.shift(); job !== undefined; job = jobs.shift()) {
-    if (job.kind === 'watch') await watch($, job.ref, job.cwd).catch(() => undefined)
-    else await refresh($, job.key).catch(() => undefined)
+    if (job.kind === 'watch') await watch($, job.ref, job.cwd, true).catch(() => undefined)
+    else await refresh($, job.key, true).catch(() => undefined)
   }
 }
 const inflight = new Map<string, Promise<void>>()
@@ -77,26 +79,31 @@ async function resolve($: $, ref: string, cwd: string): Promise<{ repo: string; 
   return found ?? (r.err || `No PR found for "${ref || 'this branch'}"`)
 }
 
-/** One refresh per PR at a time: a second caller waits for the one running. */
-function refresh($: $, key: string): Promise<void> {
+/**
+ * One refresh per PR at a time: a second caller waits for the one running.
+ * `isBackground`: run by a timer, so an aborted gh call is no interrupted hook and shows on the row.
+ */
+function refresh($: $, key: string, isBackground: boolean): Promise<void> {
   const running = inflight.get(key)
   if (running) return running
-  const run = doRefresh($, key).finally(() => inflight.delete(key))
+  const run = doRefresh($, key, isBackground).finally(() => inflight.delete(key))
   inflight.set(key, run)
 
   return run
 }
 
-async function doRefresh($: $, key: string): Promise<void> {
+async function doRefresh($: $, key: string, isBackground: boolean): Promise<void> {
+  // A hook's dispatch that ends early (Esc, a budget) aborts its gh calls quietly; a timer's shouldn't.
+  const aborted = (err: string) => (isBackground ? setError($, key, `refresh aborted: ${err}`) : undefined)
   const pr = (await read($, prs)).find(p => p.key === key)
   if (pr === undefined) return
   const login = await whoami($)
-  if (login === null) return
+  if (login === null) return aborted('gh api user')
   if (login === undefined) return setError($, key, 'gh is not logged in (gh auth status)')
 
   const fields = 'title,url,state,isDraft,headRefName,headRefOid,statusCheckRollup,comments,reviews'
   const view = await gh($, ['pr', 'view', String(pr.number), '--repo', pr.repo, '--json', fields])
-  if (view.isAborted) return
+  if (view.isAborted) return aborted(view.err)
   if (!view.ok) return setError($, key, view.err || 'gh pr view failed')
   const inline = await gh($, [
     'api',
@@ -105,7 +112,7 @@ async function doRefresh($: $, key: string): Promise<void> {
     '--jq',
     '.[]|{id,r:.in_reply_to_id,u:.user.login,t:.created_at,p:.path,l:(.line // .original_line),b:.body}',
   ])
-  if (inline.isAborted) return
+  if (inline.isAborted) return aborted(inline.err)
   const [owner, name] = pr.repo.split('/')
   const threads = await gh($, [
     'api',
@@ -122,7 +129,7 @@ async function doRefresh($: $, key: string): Promise<void> {
     '--jq',
     '.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved)|.comments.nodes[0].databaseId',
   ])
-  if (threads.isAborted) return
+  if (threads.isAborted) return aborted(threads.err)
   // Without thread states, resolved comments would come back as new; keep the last inline comments instead.
   const isInlineOk = inline.ok && threads.ok
   let snapshot: ReturnType<typeof summarize>
@@ -160,18 +167,18 @@ async function doRefresh($: $, key: string): Promise<void> {
   }
 }
 
-async function pollAll($: $): Promise<void> {
+async function pollAll($: $, isBackground: boolean): Promise<void> {
   for (const pr of await read($, prs)) {
     if (pr.snapshot !== undefined && pr.snapshot.state !== 'OPEN') continue
     try {
-      await refresh($, pr.key)
+      await refresh($, pr.key, isBackground)
     } catch (error) {
       await setError($, pr.key, String(error))
     }
   }
 }
 
-async function watch($: $, ref: string, cwd: string): Promise<string> {
+async function watch($: $, ref: string, cwd: string, isBackground: boolean): Promise<string> {
   const target = await resolve($, ref, cwd)
   if (typeof target === 'string') return target
   const key = `${target.repo}#${target.number}`
@@ -180,7 +187,7 @@ async function watch($: $, ref: string, cwd: string): Promise<string> {
       ? list
       : [...list, { key, repo: target.repo, number: target.number, isAuto: false, seenIds: [], notifiedIds: [], handedIds: [] }],
   )
-  await refresh($, key)
+  await refresh($, key, isBackground)
 
   return `Watching ${key}`
 }
@@ -346,7 +353,7 @@ export const register: Register = on => {
       isDeferred: false,
     })
     poller?.cancel()
-    poller = $.clock.every(POLL_MS, () => void pollAll($))
+    poller = $.clock.every(POLL_MS, () => void pollAll($, true))
     drainer?.cancel()
     drainer = $.clock.every(1000, () => void drain($))
 
@@ -354,12 +361,14 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    jobs.length = 0
+    // After /clear (or a resume) the process goes on with no new session.start to restart the timers.
+    if (e.reason === 'clear') await update($, prs, () => [])
+    if (e.reason === 'clear' || e.reason === 'resume') return next(e)
     poller?.cancel()
     poller = undefined
     drainer?.cancel()
     drainer = undefined
-    jobs.length = 0
-    if (e.reason === 'clear') await update($, prs, () => [])
 
     return next(e)
   })
@@ -369,7 +378,7 @@ export const register: Register = on => {
     const cwd = await $.session.cwd()
 
     if (verb === '' || verb === 'status') return { text: statusText(await read($, prs)) }
-    if (verb === 'add') return { text: await watch($, rest.join(' '), cwd) }
+    if (verb === 'add') return { text: await watch($, rest.join(' '), cwd, false) }
     if (verb === 'rm' && rest[0]) {
       await unwatch($, rest[0])
 
@@ -393,7 +402,7 @@ export const register: Register = on => {
       return { text: `Hand-off instructions for ${what === 'ci' ? 'failing checks' : 'comments'}:\n${await instructions($, what)}` }
     }
     if (verb === 'refresh') {
-      await pollAll($)
+      await pollAll($, false)
 
       return { text: statusText(await read($, prs)) }
     }
@@ -405,7 +414,7 @@ export const register: Register = on => {
     const ref = typeof e.pr === 'string' ? e.pr : ''
     const cwd = typeof e.cwd === 'string' && e.cwd !== '' ? e.cwd : await $.session.cwd()
 
-    return { result: await watch($, ref, cwd) }
+    return { result: await watch($, ref, cwd, false) }
   }).catch(() => ({ result: 'pr-watch could not add the PR; the user can run /pr-watch add <url>.' }))
 
   on('tool.call', { tool: 'mcp__pr-watch__dismiss_pr_comments' }, async ($, e) => {
